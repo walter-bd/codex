@@ -20,12 +20,13 @@ use codex_external_agent_migration::sessions::SessionImportTarget;
 use codex_external_agent_migration::sessions::SessionMetadataMode;
 use codex_external_agent_migration::sessions::append_existing_session;
 use codex_external_agent_migration::sessions::append_imported_session_connector_names;
-use codex_external_agent_migration::sessions::detect_imported_cla_session_connectors;
+use codex_external_agent_migration::sessions::detect_imported_cla_session_connectors_by_source_path;
 use codex_external_agent_migration::sessions::prepare_validated_session_import_with_metadata_mode;
 use codex_external_agent_migration::sessions::record_completed_session_imports;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::ThreadId;
 use codex_protocol::models::BaseInstructions;
+use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::RolloutItem;
@@ -46,6 +47,7 @@ use crate::config_manager::ConfigManager;
 const SESSION_IMPORT_CONCURRENCY: usize = 5;
 
 struct CompletedSessionImport {
+    cwd: PathBuf,
     import: CompletedExternalAgentSessionImport,
     connector_attribution: Option<ImportedSessionConnectorAttribution>,
 }
@@ -53,6 +55,7 @@ struct CompletedSessionImport {
 enum SessionImportOutcome {
     Created(CompletedSessionImport),
     Appended {
+        cwd: PathBuf,
         source_path: PathBuf,
         imported_thread_id: ThreadId,
         title: Option<String>,
@@ -129,7 +132,8 @@ impl ExternalAgentSessionImporter {
         while let Some(result) = import_results.next().await {
             match result {
                 Ok(Some(SessionImportOutcome::Created(completed_import))) => {
-                    item_result.record_success(
+                    item_result.record_success_with_cwd(
+                        Some(completed_import.cwd.clone()),
                         Some(completed_import.import.source_path.display().to_string()),
                         Some(completed_import.import.imported_thread_id.to_string()),
                         completed_import.import.title.clone(),
@@ -137,11 +141,13 @@ impl ExternalAgentSessionImporter {
                     completed_imports.push(completed_import);
                 }
                 Ok(Some(SessionImportOutcome::Appended {
+                    cwd,
                     source_path,
                     imported_thread_id,
                     title,
                 })) => {
-                    item_result.record_success(
+                    item_result.record_success_with_cwd(
+                        Some(cwd),
                         Some(source_path.display().to_string()),
                         Some(imported_thread_id.to_string()),
                         title,
@@ -186,37 +192,40 @@ impl ExternalAgentSessionImporter {
         if completed_imports.is_empty() {
             return item_result;
         }
-        let connector_attributions = completed_imports
+        let connector_attributions_by_source_path = completed_imports
             .iter()
-            .filter_map(|completed_import| completed_import.connector_attribution.clone())
-            .collect::<Vec<_>>();
+            .filter_map(|completed_import| {
+                completed_import
+                    .connector_attribution
+                    .clone()
+                    .map(|attribution| (completed_import.import.source_path.clone(), attribution))
+            })
+            .collect::<BTreeMap<_, _>>();
         let connector_metadata_roots = self.connector_metadata_roots.clone();
-        let mut connector_names_by_session = match tokio::task::spawn_blocking(move || {
-            detect_imported_cla_session_connectors(
-                &connector_attributions,
-                &connector_metadata_roots,
-            )
-        })
-        .await
-        {
-            Ok(connector_names_by_session) => connector_names_by_session,
-            Err(err) => {
-                record_import_error(
-                    &mut item_result,
-                    "session_connector_detection_task",
-                    Some("session_connector_detection_task_failed"),
-                    err.to_string(),
-                    /*source*/ None,
-                );
-                Default::default()
-            }
-        };
-        for completed_import in &mut completed_imports {
-            let Some(attribution) = &completed_import.connector_attribution else {
-                continue;
+        let mut attributed_connector_names_by_source_path =
+            match tokio::task::spawn_blocking(move || {
+                detect_imported_cla_session_connectors_by_source_path(
+                    &connector_attributions_by_source_path,
+                    &connector_metadata_roots,
+                )
+            })
+            .await
+            {
+                Ok(connector_names_by_source_path) => connector_names_by_source_path,
+                Err(err) => {
+                    record_import_error(
+                        &mut item_result,
+                        "session_connector_detection_task",
+                        Some("session_connector_detection_task_failed"),
+                        err.to_string(),
+                        /*source*/ None,
+                    );
+                    Default::default()
+                }
             };
-            completed_import.import.connector_names = connector_names_by_session
-                .remove(&attribution.session_id)
+        for completed_import in &mut completed_imports {
+            completed_import.import.connector_names = attributed_connector_names_by_source_path
+                .remove(&completed_import.import.source_path)
                 .unwrap_or_default();
         }
         for completed_import in &mut completed_imports {
@@ -286,6 +295,7 @@ impl ExternalAgentSessionImporter {
                 thread_id,
                 expected_source_content_sha256,
             } => {
+                let cwd = session.cwd.clone();
                 let title = session.title.clone();
                 let appended = append_existing_session(
                     &self.codex_home,
@@ -302,6 +312,7 @@ impl ExternalAgentSessionImporter {
                 )
                 .await;
                 Ok(appended.then_some(SessionImportOutcome::Appended {
+                    cwd,
                     source_path,
                     imported_thread_id: thread_id,
                     title,
@@ -326,6 +337,7 @@ impl ExternalAgentSessionImporter {
                 session_id: session_id.to_string(),
                 server_ids: attributed_mcp_server_ids,
             });
+        let cwd = session.cwd.clone();
         let title = session.title.clone();
         let imported_thread_id =
             self.persist_session(session)
@@ -337,6 +349,7 @@ impl ExternalAgentSessionImporter {
                     sub_error_type: failure.sub_error_type,
                 })?;
         Ok(CompletedSessionImport {
+            cwd,
             import: CompletedExternalAgentSessionImport {
                 source_path,
                 source_content_sha256,
@@ -436,6 +449,17 @@ impl ExternalAgentSessionImporter {
                     .base_instructions
                     .clone()
                     .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+                provenance: Some(config.base_instructions_provenance.clone().unwrap_or_else(
+                    || {
+                        if config.base_instructions.is_some() {
+                            BaseInstructionsProvenance::Custom
+                        } else {
+                            BaseInstructionsProvenance::Model {
+                                model: model_info.slug.clone(),
+                            }
+                        }
+                    },
+                )),
             },
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
