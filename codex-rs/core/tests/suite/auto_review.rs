@@ -1,6 +1,12 @@
+use codex_core::TurnInputRequest;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use codex_extension_api::ApprovalPolicyContributor;
+use codex_extension_api::ApprovalRequirement;
+use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionRegistryBuilder;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_models_manager::manager::RefreshStrategy;
@@ -19,6 +25,7 @@ use codex_protocol::openai_models::default_input_modalities;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::user_input::UserInput;
@@ -47,8 +54,22 @@ use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
+struct AutomaticReviewRequested;
+
+struct ThreadApprovalPolicyContributor;
+
+impl ApprovalPolicyContributor for ThreadApprovalPolicyContributor {
+    fn approval_requirement(&self, thread_store: &ExtensionData) -> ApprovalRequirement {
+        if thread_store.get::<AutomaticReviewRequested>().is_some() {
+            ApprovalRequirement::RequireAutomaticReview
+        } else {
+            ApprovalRequirement::Default
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Result<()> {
+async fn remote_model_override_uses_catalog_model_for_extension_strict_auto_review() -> Result<()> {
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
 
@@ -115,7 +136,10 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
     )
     .await;
 
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.approval_policy_contributor(Arc::new(ThreadApprovalPolicyContributor));
     let mut builder = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(|config| {
             config.model = Some("gpt-5.4".to_string());
@@ -165,7 +189,7 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
 
     core_test_support::submit_thread_settings(
         &codex,
-        codex_protocol::protocol::ThreadSettingsOverrides {
+        ThreadSettingsOverrides {
             model: Some(model.to_string()),
             ..Default::default()
         },
@@ -176,22 +200,19 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
     let (sandbox_policy, permission_profile) =
         turn_permission_fields(PermissionProfile::read_only(), cwd_path.as_path());
     codex
-        .submit(Op::UserInput {
-            items: vec![UserInput::Text {
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
                 text: "run the Guardian model override check".into(),
                 text_elements: Vec::new(),
-            }],
-            final_output_json_schema: None,
-            responsesapi_client_metadata: None,
-            additional_context: Default::default(),
-            thread_settings: codex_protocol::protocol::ThreadSettingsOverrides {
+            }])
+            .with_thread_settings(ThreadSettingsOverrides {
                 environments: Some(local_selections(cwd_path)),
                 approval_policy: Some(AskForApproval::OnRequest),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
                 ..Default::default()
-            },
-        })
+            }),
+        )
         .await?;
 
     let permissions_request = wait_for_event(&codex, |event| {
@@ -206,12 +227,15 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
     };
     assert_eq!(permissions_request.call_id, permissions_call_id);
     codex
+        .thread_extension_data()
+        .insert(AutomaticReviewRequested);
+    codex
         .submit(Op::RequestPermissionsResponse {
             id: permissions_request.call_id,
             response: RequestPermissionsResponse {
                 permissions: permissions_request.permissions,
                 scope: PermissionGrantScope::Turn,
-                strict_auto_review: true,
+                strict_auto_review: false,
             },
         })
         .await?;
@@ -260,6 +284,8 @@ fn remote_model_with_auto_review_override(slug: &str, review_model: &str) -> Mod
         used_fallback_model_metadata: false,
         supports_search_tool: false,
         use_responses_lite: false,
+        node_repl_auto_review_required: false,
+        node_repl_disabled: false,
         auto_review_model_override: Some(review_model.to_string()),
         model_specialty: None,
         tool_mode: None,
@@ -281,7 +307,6 @@ fn remote_model_with_auto_review_override(slug: &str, review_model: &str) -> Mod
         apply_patch_tool_type: Some(ApplyPatchToolType::Freeform),
         web_search_tool_type: Default::default(),
         truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
-        supports_parallel_tool_calls: false,
         supports_image_detail_original: false,
         context_window: Some(272_000),
         max_context_window: None,

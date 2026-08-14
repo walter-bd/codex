@@ -295,19 +295,45 @@ pub trait ToolContributor: Send + Sync {
 
 /// Contributor for host-owned tool lifecycle gates.
 ///
-/// Implementations should use these callbacks to observe tool execution without
-/// inspecting or rewriting tool input/output. Use `ToolContributor` for owning a
-/// tool implementation and hooks for policy that needs tool payloads.
+/// Implementations should use these callbacks to observe tool execution and its
+/// exposed input without rewriting the invocation. Use `ToolContributor` for
+/// owning a tool implementation and hooks for policy that changes tool payloads.
 pub trait ToolLifecycleContributor: Send + Sync {
-    /// Called once the host has accepted a tool call for execution.
+    /// Called after pre-tool hooks finalize an invocation and before execution.
+    ///
+    /// Calls blocked by hooks, or whose hook-provided input cannot be applied,
+    /// do not reach this callback.
     fn on_tool_start<'a>(&'a self, _input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
         Box::pin(std::future::ready(()))
     }
 
     /// Called after the tool call returns, is blocked, fails, or is cancelled.
+    ///
+    /// A matching start callback does not exist when execution is blocked,
+    /// hook-provided input cannot be applied, or cancellation wins first.
     fn on_tool_finish<'a>(&'a self, _input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {
         Box::pin(std::future::ready(()))
     }
+}
+
+/// Approval behavior requested by an extension for the current thread.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ApprovalRequirement {
+    /// Preserve the host's configured approval behavior.
+    #[default]
+    Default,
+    /// Ask the host to require automatic review before an action executes.
+    RequireAutomaticReview,
+}
+
+/// Contributes thread-scoped approval requirements from extension-owned state.
+///
+/// Implementations should keep this callback cheap and must not perform I/O.
+/// The host remains responsible for enforcing managed policy and selecting the
+/// trusted reviewer that satisfies the requested requirement.
+pub trait ApprovalPolicyContributor: Send + Sync {
+    /// Returns the current approval requirement for the supplied thread.
+    fn approval_requirement(&self, thread_store: &ExtensionData) -> ApprovalRequirement;
 }
 
 /// Extension contribution that can claim rendered approval-review prompts.
