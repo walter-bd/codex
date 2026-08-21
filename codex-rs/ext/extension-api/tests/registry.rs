@@ -3,8 +3,6 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use codex_extension_api::ApprovalPolicyContributor;
-use codex_extension_api::ApprovalRequirement;
 use codex_extension_api::ApprovalReviewContributor;
 use codex_extension_api::ConfigContributor;
 use codex_extension_api::ContextContributor;
@@ -117,12 +115,6 @@ impl ToolContributor for AllContributors {
 
 impl ToolLifecycleContributor for AllContributors {}
 
-impl ApprovalPolicyContributor for AllContributors {
-    fn approval_requirement(&self, _thread_store: &ExtensionData) -> ApprovalRequirement {
-        ApprovalRequirement::RequireAutomaticReview
-    }
-}
-
 impl TurnItemContributor for AllContributors {
     fn contribute<'a>(
         &'a self,
@@ -143,6 +135,7 @@ impl ApprovalReviewContributor for AllContributors {
         _session_store: &'a ExtensionData,
         _thread_store: &'a ExtensionData,
         _prompt: &'a str,
+        _extension_metrics: Option<Arc<dyn ExtensionMetrics>>,
     ) -> ExtensionFuture<'a, Option<ReviewDecision>> {
         Box::pin(async move {
             let _self = self;
@@ -165,7 +158,6 @@ async fn build_round_trips_every_contributor_category() {
     builder.tool_contributor(contributor.clone());
     builder.tool_lifecycle_contributor(contributor.clone());
     builder.turn_item_contributor(contributor.clone());
-    builder.approval_policy_contributor(contributor.clone());
     builder.approval_review_contributor(contributor);
     let registry = builder.build();
 
@@ -180,15 +172,12 @@ async fn build_round_trips_every_contributor_category() {
     assert_eq!(registry.tool_lifecycle_contributors().len(), 1);
     assert_eq!(registry.turn_item_contributors().len(), 1);
     assert_eq!(
-        registry.approval_requirement(&ExtensionData::new("thread")),
-        ApprovalRequirement::RequireAutomaticReview
-    );
-    assert_eq!(
         registry
             .approval_review(
                 &ExtensionData::new("session"),
                 &ExtensionData::new("thread"),
                 "review this",
+                /*extension_metrics*/ None,
             )
             .await,
         Some(ReviewDecision::ApprovedForSession)
@@ -335,6 +324,7 @@ impl ApprovalReviewContributor for RecordingApprovalContributor {
         session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
         prompt: &'a str,
+        _extension_metrics: Option<Arc<dyn ExtensionMetrics>>,
     ) -> ExtensionFuture<'a, Option<ReviewDecision>> {
         Box::pin(async move {
             self.calls
@@ -376,6 +366,7 @@ async fn approval_review_returns_first_claim_and_short_circuits() {
             &ExtensionData::new("session-1"),
             &ExtensionData::new("thread-1"),
             "allow command?",
+            /*extension_metrics*/ None,
         )
         .await;
 
@@ -464,6 +455,7 @@ async fn empty_registry_does_not_claim_approval_review() {
                 &ExtensionData::new("session"),
                 &ExtensionData::new("thread"),
                 "unclaimed",
+                /*extension_metrics*/ None,
             )
             .await,
         None
