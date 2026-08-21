@@ -127,6 +127,13 @@ pub(crate) async fn apply_compact_model_override(
             .await,
     );
     Arc::new(StepContext {
+        model_info: Arc::clone(&turn.model_info),
+        reasoning_effort: turn.reasoning_effort.clone(),
+        reasoning_summary: turn.reasoning_summary,
+        service_tier: turn.config.service_tier.clone(),
+        approval_policy: turn.approval_policy(),
+        approvals_reviewer: turn.config.approvals_reviewer,
+        session_telemetry: turn.session_telemetry.clone(),
         turn,
         environments: step_context.environments.clone(),
         selected_capability_roots: step_context.selected_capability_roots.clone(),
