@@ -263,7 +263,7 @@ async fn run_remote_compact_task_inner_impl(
                 let warning = EventMsg::Warning(WarningEvent {
                     message: format!(
                         "Compaction with model `{}` failed; fell back to `{}`.",
-                        turn_context.model_info.slug, fallback_turn_context.model_info.slug
+                        turn_context.model_info().slug, fallback_turn_context.model_info().slug
                     ),
                 });
                 sess.send_event(turn_context, warning).await;

@@ -122,23 +122,29 @@ pub(crate) async fn apply_compact_model_override(
     let Some(model) = step_context.turn.config.compact_model.clone() else {
         return Arc::clone(step_context);
     };
-    if model == step_context.turn.model_info.slug {
+    if model == step_context.turn.model_info().slug {
         return Arc::clone(step_context);
     }
+    // `with_model` re-pins the turn's settings (model_info, reasoning effort,
+    // summary, service tier, telemetry) to the compact model, so every derived
+    // value below must come from the new turn rather than the original step.
     let turn = Arc::new(
         step_context
             .turn
             .with_model(model, &sess.services.models_manager)
             .await,
     );
+    let settings = Arc::clone(&turn.initial_settings);
+    let token_budget = crate::session::token_budget::resolve_token_budget(
+        turn.configured_token_budget.as_ref(),
+        turn.use_model_token_budget_defaults,
+        settings.model_info.as_ref(),
+    );
+    let session_telemetry = turn.session_telemetry.clone();
     Arc::new(StepContext {
-        model_info: Arc::clone(&turn.model_info),
-        reasoning_effort: turn.reasoning_effort.clone(),
-        reasoning_summary: turn.reasoning_summary,
-        service_tier: turn.config.service_tier.clone(),
-        approval_policy: turn.approval_policy(),
-        approvals_reviewer: turn.config.approvals_reviewer,
-        session_telemetry: turn.session_telemetry.clone(),
+        settings,
+        token_budget,
+        session_telemetry,
         turn,
         environments: step_context.environments.clone(),
         selected_capability_roots: step_context.selected_capability_roots.clone(),
@@ -288,7 +294,7 @@ async fn run_compact_task_inner_impl(
     // Compaction can run on a different (cheaper/faster) model than the turn that
     // triggered it, if the user configured `compact_model`.
     let turn_context = match turn_context.config.compact_model.clone() {
-        Some(model) if model != turn_context.model_info.slug => Arc::new(
+        Some(model) if model != turn_context.model_info().slug => Arc::new(
             turn_context
                 .with_model(model, &sess.services.models_manager)
                 .await,

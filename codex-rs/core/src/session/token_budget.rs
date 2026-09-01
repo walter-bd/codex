@@ -27,7 +27,7 @@ pub(super) fn has_explicit_settings(config: &Config) -> bool {
 }
 
 /// Resolves user-configured token-budget preferences against the current model's defaults.
-pub(super) fn resolve_token_budget(
+pub(crate) fn resolve_token_budget(
     configured_token_budget: Option<&TokenBudgetConfig>,
     use_model_defaults: bool,
     model_info: &ModelInfo,
