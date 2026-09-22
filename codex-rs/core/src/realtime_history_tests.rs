@@ -29,6 +29,7 @@ fn started_state() -> RealtimeHistoryState {
     state.observe(&EventMsg::TurnStarted(
         codex_protocol::protocol::TurnStartedEvent {
             turn_id: "turn-1".to_string(),
+            root_turn_id: None,
             trace_id: None,
             started_at: None,
             model_context_window: None,
@@ -94,6 +95,7 @@ fn mcp_tool_call(id: &str, server: &str, status: McpToolCallStatus) -> TurnItem 
         arguments: serde_json::Value::Null,
         connector_id: None,
         mcp_app_resource_uri: None,
+        mcp_app_ui: None,
         link_id: None,
         app_name: None,
         action_name: None,
@@ -128,6 +130,7 @@ fn interrupted_turn_is_not_associated_with_a_new_voice_session(
     state.observe(&EventMsg::TurnStarted(
         codex_protocol::protocol::TurnStartedEvent {
             turn_id: "turn-1".to_string(),
+            root_turn_id: None,
             trace_id: None,
             started_at: None,
             model_context_window: None,
@@ -222,6 +225,7 @@ fn promotes_backing_agent_artifacts_once_without_a_client_request() {
         phase: None,
         memory_citation: None,
         delivery: None,
+        questions: None,
     }));
     assert!(state.observe(&completed).items.is_empty());
 
@@ -298,6 +302,7 @@ fn promotes_distinct_visualizations_once_and_ignores_markdown_fences() {
         phase: None,
         memory_citation: None,
         delivery: None,
+        questions: None,
     }));
     assert!(state.observe(&completed).items.is_empty());
 }

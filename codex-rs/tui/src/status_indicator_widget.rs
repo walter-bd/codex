@@ -3,6 +3,8 @@
 //! The row renders a separately owned clock, the optional interrupt hint, and short inline
 //! context (for example, the unified-exec background-process summary). Keeping
 //! these pieces on one line avoids vertical layout churn in the bottom pane.
+//! Hook activity uses the remaining space or its own line on overflow, so it
+//! never displaces background-process controls.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -21,19 +23,24 @@ use unicode_width::UnicodeWidthStr;
 use crate::app_event_sender::AppEventSender;
 use crate::key_hint;
 use crate::key_hint::ShortcutHint;
+use crate::line_truncation::line_width;
 use crate::line_truncation::truncate_line_with_ellipsis_if_overflow;
 use crate::motion::MotionMode;
 use crate::motion::ReducedMotionIndicator;
 use crate::motion::activity_indicator;
-use crate::motion::shimmer_text;
 use crate::render::renderable::Renderable;
 use crate::text_formatting::capitalize_first;
 use crate::tui::FrameRequester;
+use crate::width::display_width;
 use crate::wrapping::RtOptions;
 use crate::wrapping::word_wrap_lines;
 
 mod timer;
 pub(crate) use timer::StatusTimer;
+
+#[path = "summary_shimmer.rs"]
+mod summary_shimmer;
+use summary_shimmer::summary_shimmer;
 
 pub(crate) const STATUS_DETAILS_DEFAULT_MAX_LINES: usize = 3;
 const DETAILS_PREFIX: &str = "  └ ";
@@ -48,16 +55,20 @@ pub(crate) enum StatusDetailsCapitalization {
 pub(crate) struct StatusIndicatorWidget {
     /// Animated header text (defaults to "Working").
     header: String,
+    header_started_at: Instant,
     details: Option<String>,
     details_max_lines: usize,
     /// Optional suffix rendered after the elapsed/interrupt segment.
     inline_message: Option<String>,
+    /// Hook activity may move below the status row when it cannot fit in full.
+    hook_status_message: Option<String>,
     show_interrupt_hint: bool,
     interrupt_binding: Option<ShortcutHint>,
 
     app_event_tx: AppEventSender,
     frame_requester: FrameRequester,
     animations_enabled: bool,
+    effects: codex_config::types::TuiEffects,
 }
 
 // Format elapsed seconds into a compact human-friendly form used by the status line.
@@ -82,17 +93,21 @@ impl StatusIndicatorWidget {
         app_event_tx: AppEventSender,
         frame_requester: FrameRequester,
         animations_enabled: bool,
+        effects: codex_config::types::TuiEffects,
     ) -> Self {
         Self {
             header: String::from("Working"),
+            header_started_at: Instant::now(),
             details: None,
             details_max_lines: STATUS_DETAILS_DEFAULT_MAX_LINES,
             inline_message: None,
+            hook_status_message: None,
             show_interrupt_hint: true,
             interrupt_binding: Some(key_hint::plain(KeyCode::Esc).into()),
             app_event_tx,
             frame_requester,
             animations_enabled,
+            effects,
         }
     }
 
@@ -102,7 +117,10 @@ impl StatusIndicatorWidget {
 
     /// Update the animated header label (left of the brackets).
     pub(crate) fn update_header(&mut self, header: String) {
-        self.header = header;
+        if self.header != header {
+            self.header = header;
+            self.header_started_at = Instant::now();
+        }
     }
 
     /// Update the details text shown below the header.
@@ -133,6 +151,10 @@ impl StatusIndicatorWidget {
         self.inline_message = message
             .map(|message| message.trim().to_string())
             .filter(|message| !message.is_empty());
+    }
+
+    pub(crate) fn update_hook_status_message(&mut self, message: Option<String>) {
+        self.hook_status_message = message;
     }
 
     pub(crate) fn header(&self) -> &str {
@@ -194,48 +216,45 @@ struct StatusIndicator<'a> {
     timer: &'a StatusTimer,
 }
 
-impl Renderable for StatusIndicator<'_> {
-    fn desired_height(&self, width: u16) -> u16 {
-        1 + u16::try_from(self.row.wrapped_details_lines(width).len()).unwrap_or(0)
-    }
-
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        if area.is_empty() {
-            return;
-        }
-
+impl StatusIndicator<'_> {
+    // Share width decisions between height measurement and rendering, including
+    // wide Unicode characters, remapped interrupt hints, and elapsed-time text.
+    fn lines(&self, width: u16) -> Vec<Line<'static>> {
         let row = self.row;
-        if row.animations_enabled {
-            // Schedule next animation frame.
-            row.frame_requester
-                .schedule_frame_in(Duration::from_millis(32));
-        }
         let now = Instant::now();
-        let elapsed_duration = self.timer.elapsed_at(now);
+        let elapsed_duration = self.timer.display_started_at.map_or_else(
+            || self.timer.elapsed_at(now),
+            |started_at| now.saturating_duration_since(started_at),
+        );
         let pretty_elapsed = fmt_elapsed_compact(elapsed_duration.as_secs());
-        let motion_mode = MotionMode::from_animations_enabled(row.animations_enabled);
+        let progress =
+            MotionMode::from_animations_enabled(row.animations_enabled && row.effects.progress);
+        let shimmer =
+            MotionMode::from_animations_enabled(row.animations_enabled && row.effects.shimmer);
 
         let mut spans = Vec::with_capacity(5);
         if let Some(indicator) = activity_indicator(
             Some(self.timer.last_resume_at),
-            motion_mode,
+            progress,
             ReducedMotionIndicator::Hidden,
         ) {
             spans.push(indicator);
             spans.push(" ".into());
         }
-        spans.extend(shimmer_text(&row.header, motion_mode));
+        spans.extend(summary_shimmer(
+            &row.header,
+            now.saturating_duration_since(row.header_started_at),
+            shimmer,
+        ));
         if !spans.is_empty() {
             spans.push(" ".into());
         }
         if row.show_interrupt_hint
             && let Some(interrupt_binding) = row.interrupt_binding
         {
-            spans.extend(vec![
-                format!("({pretty_elapsed} • ").dim(),
-                interrupt_binding.into(),
-                " to interrupt)".dim(),
-            ]);
+            spans.push(format!("({pretty_elapsed} • ").dim());
+            spans.extend(interrupt_binding.spans());
+            spans.push(" to interrupt)".dim());
         } else {
             spans.push(format!("({pretty_elapsed})").dim());
         }
@@ -246,19 +265,53 @@ impl Renderable for StatusIndicator<'_> {
             spans.push(message.clone().dim());
         }
 
+        let mut header = Line::from(spans);
+        let mut hook_overflow = None;
+        if let Some(message) = &row.hook_status_message {
+            if line_width(&header) + display_width(" · ") + display_width(message)
+                <= usize::from(width)
+            {
+                header.spans.extend([" · ".dim(), message.clone().dim()]);
+            } else {
+                hook_overflow = Some(truncate_line_with_ellipsis_if_overflow(
+                    Line::from(vec![DETAILS_PREFIX.dim(), message.clone().dim()]),
+                    usize::from(width),
+                ));
+            }
+        }
         let mut lines = Vec::new();
         lines.push(truncate_line_with_ellipsis_if_overflow(
-            Line::from(spans),
-            usize::from(area.width),
+            header,
+            usize::from(width),
         ));
-        if area.height > 1 {
-            // If there is enough space, add the details lines below the header.
-            let details = row.wrapped_details_lines(area.width);
-            let max_details = usize::from(area.height.saturating_sub(1));
-            lines.extend(details.into_iter().take(max_details));
-        }
+        lines.extend(hook_overflow);
+        lines.extend(row.wrapped_details_lines(width));
+        lines
+    }
+}
 
-        Paragraph::new(Text::from(lines)).render(area, buf);
+impl Renderable for StatusIndicator<'_> {
+    fn desired_height(&self, width: u16) -> u16 {
+        self.lines(width).len() as u16
+    }
+
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        if area.is_empty() {
+            return;
+        }
+        if self.row.animations_enabled || self.timer.display_started_at.is_some() {
+            let interval_ms = if self.row.animations_enabled
+                && (self.row.effects.progress || self.row.effects.shimmer)
+            {
+                32
+            } else {
+                1_000
+            };
+            self.row
+                .frame_requester
+                .schedule_frame_in(Duration::from_millis(interval_ms));
+        }
+        Paragraph::new(Text::from(self.lines(area.width))).render(area, buf);
     }
 }
 
@@ -272,6 +325,23 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn changed_summary_restarts_shimmer_but_repeated_summary_keeps_phase() {
+        let (tx, _rx) = unbounded_channel();
+        let mut row = StatusIndicatorWidget::new(
+            AppEventSender::new(tx),
+            FrameRequester::test_dummy(),
+            /*animations_enabled*/ true,
+            Default::default(),
+        );
+        let previous = Instant::now() - Duration::from_secs(/*secs*/ 1);
+        row.header_started_at = previous;
+        row.update_header("Working".to_owned());
+        assert_eq!(row.header_started_at, previous);
+        row.update_header("Mapping the app structure".to_owned());
+        assert!(row.header_started_at > previous);
+    }
 
     #[test]
     fn fmt_elapsed_compact_formats_seconds_minutes_hours() {
@@ -296,6 +366,7 @@ mod tests {
             tx,
             crate::tui::FrameRequester::test_dummy(),
             /*animations_enabled*/ true,
+            Default::default(),
         );
 
         // Render into a fixed-size test terminal and snapshot the backend.
@@ -315,6 +386,7 @@ mod tests {
             tx,
             crate::tui::FrameRequester::test_dummy(),
             /*animations_enabled*/ true,
+            Default::default(),
         );
 
         // Render into a fixed-size test terminal and snapshot the backend.
@@ -333,6 +405,7 @@ mod tests {
             tx,
             crate::tui::FrameRequester::test_dummy(),
             /*animations_enabled*/ false,
+            Default::default(),
         );
         w.update_details(
             Some("A man a plan a canal panama".to_string()),
@@ -362,6 +435,7 @@ mod tests {
             tx,
             crate::tui::FrameRequester::test_dummy(),
             /*animations_enabled*/ false,
+            Default::default(),
         );
         let mut timer = StatusTimer::default();
         timer.pause_at(timer.last_resume_at);
@@ -386,6 +460,7 @@ mod tests {
             tx,
             crate::tui::FrameRequester::test_dummy(),
             /*animations_enabled*/ false,
+            Default::default(),
         );
         w.set_interrupt_binding(Some(key_hint::plain(KeyCode::F(12)).into()));
         let mut timer = StatusTimer::default();
@@ -399,6 +474,53 @@ mod tests {
     }
 
     #[test]
+    fn hook_status_reflows_without_displacing_controls_or_details() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let mut w = StatusIndicatorWidget::new(
+            AppEventSender::new(tx),
+            crate::tui::FrameRequester::test_dummy(),
+            /*animations_enabled*/ false,
+            Default::default(),
+        );
+        let mut timer = StatusTimer::default();
+        timer.pause_at(timer.last_resume_at);
+        w.update_hook_status_message(Some("checking 日本語 ｶﾞﾊﾟ policy".to_string()));
+        w.update_details(
+            Some("existing details".to_string()),
+            StatusDetailsCapitalization::Preserve,
+            STATUS_DETAILS_DEFAULT_MAX_LINES,
+        );
+
+        for (background, snapshot) in [
+            (None, "hook_status_reflows_without_background_activity"),
+            (
+                Some("1 background terminal running · /ps to view · /stop to close"),
+                "hook_status_reflows_with_background_activity",
+            ),
+        ] {
+            w.update_inline_message(background.map(str::to_string));
+            let mut expected = "Working (0s • esc to interrupt)".to_string();
+            if let Some(background) = background {
+                expected.push_str(&format!(" · {background}"));
+            }
+            expected.push_str(" · checking 日本語 ｶﾞﾊﾟ policy");
+            let fit_width = display_width(&expected) as u16;
+            let mut frames = Vec::new();
+            for width in [fit_width, fit_width - 1, 24, fit_width] {
+                let height = w.with_timer(&timer).desired_height(width);
+                assert_eq!(height, if width >= fit_width { 2 } else { 3 });
+                let mut terminal =
+                    Terminal::new(TestBackend::new(width, height)).expect("terminal");
+                terminal
+                    .draw(|f| w.with_timer(&timer).render(f.area(), f.buffer_mut()))
+                    .expect("draw");
+                frames.push(format!("{width} columns:\n{}", terminal.backend()));
+            }
+            insta::assert_snapshot!(snapshot, frames.join("\n"));
+        }
+    }
+
+    #[test]
     fn details_overflow_adds_ellipsis() {
         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
@@ -406,6 +528,7 @@ mod tests {
             tx,
             crate::tui::FrameRequester::test_dummy(),
             /*animations_enabled*/ true,
+            Default::default(),
         );
         w.update_details(
             Some("abcd abcd abcd abcd".to_string()),
@@ -430,6 +553,7 @@ mod tests {
             tx,
             crate::tui::FrameRequester::test_dummy(),
             /*animations_enabled*/ true,
+            Default::default(),
         );
         w.update_details(
             Some("cargo test -p codex-core and then cargo test -p codex-tui".to_string()),
@@ -453,3 +577,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "status_indicator_widget/effects_tests.rs"]
+mod effects_tests;

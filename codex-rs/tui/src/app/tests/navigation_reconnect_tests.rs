@@ -5,7 +5,10 @@ use super::disconnect::serve_reconnect_requests;
 use super::*;
 use crate::app::reconnect::ReconnectPresentation;
 use crate::app::reconnect::reconnect;
+use crate::app_event::AgentsOverviewThreadRefresh;
+use crate::app_event::WindowsSandboxEnableMode;
 use crate::app_server_session::ThreadParamsMode;
+use codex_app_server_client::AppServerEvent;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
@@ -18,10 +21,11 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
     use tokio::net::UnixListener;
 
     // Losing an optional, previously opened thread must not strand the command center either.
-    for (previous_thread, changed_child_permissions) in [
-        (None, false),
-        (Some(ThreadId::new()), false),
-        (Some(ThreadId::new()), true),
+    for (previous_thread, changed_child_permissions, overview_initialized) in [
+        (None, false, false),
+        (None, false, true),
+        (Some(ThreadId::new()), false, true),
+        (Some(ThreadId::new()), true, true),
     ] {
         let (mut app, mut events, _) = make_test_app_with_channels().await;
         app.keymap.app.open_agents = vec![crate::key_hint::alt(KeyCode::Char('a'))];
@@ -37,7 +41,9 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             app.config
                 .permissions
                 .set_permission_profile(PermissionProfile::read_only())?;
-            app.runtime_approval_policy_override = Some(AskForApproval::OnRequest);
+            app.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
+                AskForApproval::OnRequest,
+            ));
             app.runtime_permission_profile_override =
                 Some(RuntimePermissionProfileOverride::from_config(&app.config));
             let mut session = test_thread_session(id, app.config.cwd.to_path_buf());
@@ -118,7 +124,15 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                 },
             )?,
         ];
-        app.agents_overview.threads = stale.clone();
+        let stale_threads = stale
+            .iter()
+            .map(|thread| Ok((ThreadId::from_string(&thread.id)?, Some(thread.clone()))))
+            .collect::<Result<HashMap<_, _>>>()?;
+        app.agents_overview.threads = stale_threads.clone();
+        app.agents_overview
+            .last_messages
+            .insert(selected, "Pre-disconnect answer".into());
+        app.agents_overview.initialized = overview_initialized;
         let view = app.agents_overview_view(
             stale.clone(),
             Some(if previous_thread.is_some() {
@@ -130,12 +144,18 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
         app.agents_overview.visible_thread_ids = view.thread_ids();
         app.chat_widget.show_bottom_pane_view(Box::new(view));
         app.agents_overview.view_state.lock().unwrap().input = "Keep this task draft".into();
-        app.agents_overview.view_state.lock().unwrap().renaming = previous_thread.is_some();
+        app.agents_overview.view_state.lock().unwrap().rename_target =
+            Some(if previous_thread.is_some() {
+                vanished
+            } else {
+                selected
+            });
+        let draft = |app: &App| app.agents_overview.view_state.lock().unwrap().input.clone();
         let stale_request = Uuid::new_v4();
         app.agents_overview.request_id = Some(stale_request);
         app.agents_overview.refresh_pending = true;
         let refresh = tokio::spawn(std::future::pending::<()>());
-        app.agents_overview.view_state.lock().unwrap().refresh_task = Some(refresh.abort_handle());
+        app.agents_overview.refresh_task = Some(refresh.abort_handle());
         let directory = tempfile::tempdir()?;
         let socket_path = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket_path)?;
@@ -143,8 +163,21 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             socket_path: codex_utils_absolute_path::AbsolutePathBuf::try_from(socket_path.clone())?,
         };
         app.app_server_target = AppServerTarget::LocalDaemon {
+            allow_embedded_fallback: true,
             endpoint: endpoint.clone(),
         };
+        let interrupted_setup = previous_thread.is_none() && !overview_initialized;
+        if interrupted_setup {
+            let preset = codex_utils_approval_presets::builtin_approval_presets()
+                .into_iter()
+                .find(|preset| preset.id == "auto")
+                .expect("auto preset");
+            app.windows_sandbox.pending_setup =
+                Some((WindowsSandboxEnableMode::Elevated, preset, None));
+            app.windows_sandbox.setup_started_at = Some(Instant::now());
+        } else if previous_thread.is_none() {
+            app.chat_widget.windows_sandbox_elevated_setup_complete = true;
+        }
         let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_available = Arc::clone(&available);
         let restored_previous = previous_thread
@@ -187,6 +220,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                             Some(json!({"result": {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}}))
                         }
                         "thread/loaded/list" => Some(json!({"result": {"data": [selected, added], "nextCursor": null}})),
+                        "thread/list" => Some(json!({"result": {"data": [], "nextCursor": null}})),
                         "thread/turns/list" => Some(json!({"result": {"data": [], "nextCursor": null}})),
                         "thread/goal/get" => Some(json!({"result": {"goal": null}})),
                         "thread/read" if request.params.as_ref().unwrap()["threadId"] == child.to_string() => Some(json!({"result": {"thread": child_thread}})),
@@ -196,6 +230,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                             thread.turns = vec![test_turn("saved", status, Vec::new())];
                             json!({"result": {"thread": thread}})
                         } else if server_available.load(std::sync::atomic::Ordering::SeqCst) { json!({"result": {"thread": restored_previous}}) } else { json!({"error": {"code": -32600, "message": "thread no longer exists"}}) }),
+                        "thread/read" if request.params.as_ref().unwrap()["threadId"] == vanished.to_string() => Some(json!({"error": {"code": -32600, "message": "thread no longer exists"}})),
                         "thread/read" => Some(json!({"result": {"thread": fresh.iter().find(|thread| request.params.as_ref().unwrap()["threadId"] == thread.id).unwrap()}})),
                         method => panic!("unexpected daemon reconnect request: {method}"),
                     }
@@ -224,6 +259,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
         let disconnected = session.next_event().await.unwrap();
         app.handle_app_server_event(&session, disconnected).await;
         assert!(app.reconnect.offline);
+        assert!(app.agents_overview.last_messages.is_empty());
         assert!(refresh.await.unwrap_err().is_cancelled());
         assert_eq!(
             (
@@ -232,7 +268,15 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             ),
             (None, false)
         );
-        app.apply_agents_overview_thread_refresh(&session, stale_request, Ok(Vec::new()));
+        app.apply_agents_overview_thread_refresh(
+            &session,
+            stale_request,
+            Ok(AgentsOverviewThreadRefresh {
+                last_messages: HashMap::new(),
+                threads: HashMap::new(),
+                recent_seed_complete: false,
+            }),
+        );
         assert_eq!(app.agents_overview.visible_thread_ids.len(), 2);
         let mut tui = crate::tui::test_support::make_test_tui()?;
         app.handle_tui_event(
@@ -243,10 +287,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
         .await?;
         app.handle_tui_event(&mut tui, &mut session, TuiEvent::Paste("!".into()))
             .await?;
-        assert_eq!(
-            app.agents_overview.view_state.lock().unwrap().input,
-            "Keep this task draft!"
-        );
+        assert_eq!(draft(&app), "Keep this task draft!");
         if previous_thread.is_none() {
             assert_snapshot!(
                 "daemon_command_center_reconnecting",
@@ -266,14 +307,44 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
         let connected = reconnect(
             app.app_server_target.clone(),
             app.config.clone(),
+            app.local_settings.clone(),
             previous_thread,
             /*remote_cwd*/ None,
             session.thread_tool_transport(),
             ReconnectPresentation::Overview,
         )
         .await?;
-        app.finish_reconnect(&mut tui, &mut session, &mut events, connected)
-            .await?;
+        app.finish_reconnect(
+            &mut tui,
+            &mut session,
+            &mut events,
+            connected,
+            CODEX_CLI_VERSION,
+        )
+        .await?;
+        if interrupted_setup {
+            assert!(app.windows_sandbox.pending_setup.is_none());
+            assert!(app.windows_sandbox.setup_started_at.is_none());
+            let mut retained = Vec::new();
+            let mut saw_warning = false;
+            while let Ok(event) = events.try_recv() {
+                if let AppEvent::InsertHistoryCell(cell) = &event {
+                    let rendered = lines_to_single_string(&cell.display_lines(/*width*/ 100));
+                    if rendered.contains("Windows sandbox setup was interrupted") {
+                        insta::assert_snapshot!(rendered, @"■ Windows sandbox setup was interrupted. Restart Codex before using Agent mode.");
+                        saw_warning = true;
+                        continue;
+                    }
+                }
+                retained.push(event);
+            }
+            assert!(saw_warning);
+            for event in retained {
+                app.app_event_tx.send(event);
+            }
+        } else if previous_thread.is_none() {
+            assert!(app.chat_widget.windows_sandbox_elevated_setup_complete);
+        }
         assert!(!app.reconnect.offline);
         assert_eq!(app.current_displayed_thread_id(), previous_thread);
 
@@ -293,6 +364,18 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             Ok::<_, color_eyre::Report>(())
         })
         .await??;
+        assert!(app.agents_overview.visible_thread_ids.contains(&vanished));
+
+        // Missing metadata alone does not evict a retained row; an archive notification does.
+        app.handle_app_server_event(
+            &session,
+            AppServerEvent::ServerNotification(Box::new(ServerNotification::ThreadArchived(
+                ThreadArchivedNotification {
+                    thread_id: vanished.to_string(),
+                },
+            ))),
+        )
+        .await;
         let index = app
             .chat_widget
             .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
@@ -303,7 +386,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
         assert!(!app.agents_overview.visible_thread_ids.contains(&vanished));
         assert!(app.agents_overview.visible_thread_ids.contains(&added));
         assert_eq!(
-            app.agents_overview.view_state.lock().unwrap().input,
+            draft(&app),
             if previous_thread.is_some() {
                 ""
             } else {
@@ -325,7 +408,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             .await?;
             assert!(
                 !std::iter::from_fn(|| events.try_recv().ok())
-                    .any(|event| matches!(event, AppEvent::DispatchAgentsOverviewTask { .. }))
+                    .any(|event| matches!(event, AppEvent::NewAgentsOverviewSession { .. }))
             );
         }
         assert!(
@@ -336,7 +419,15 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                 .connection_notice
                 .is_none()
         );
-        app.apply_agents_overview_thread_refresh(&session, stale_request, Ok(stale));
+        app.apply_agents_overview_thread_refresh(
+            &session,
+            stale_request,
+            Ok(AgentsOverviewThreadRefresh {
+                last_messages: HashMap::new(),
+                threads: stale_threads,
+                recent_seed_complete: true,
+            }),
+        );
         assert!(!app.agents_overview.visible_thread_ids.contains(&vanished));
 
         if let Some(id) = previous_thread {
@@ -352,7 +443,19 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             let history = drain_history(&mut app, &mut tui, &mut session, &mut events).await?;
             assert!(history.contains("Cached previous conversation"));
 
-            let content = &history[history.find("Cached previous conversation").unwrap()..];
+            app.handle_tui_event(
+                &mut tui,
+                &mut session,
+                TuiEvent::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+            )
+            .await?;
+            let preserved_history =
+                drain_history(&mut app, &mut tui, &mut session, &mut events).await?;
+            assert_eq!(preserved_history, history);
+
+            let content = &preserved_history[preserved_history
+                .find("Cached previous conversation")
+                .unwrap()..];
             assert_snapshot!(
                 "reconnected_unavailable_conversation",
                 format!(
@@ -407,7 +510,9 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                 &PermissionProfile::Disabled
             );
             if changed_child_permissions {
-                app.runtime_approval_policy_override = Some(AskForApproval::Never);
+                app.runtime_approval_policy_override = Some(
+                    RuntimeApprovalPolicyOverride::Explicit(AskForApproval::Never),
+                );
                 app.runtime_permission_profile_override = Some(
                     RuntimePermissionProfileOverride::from_config(app.chat_widget.config_ref()),
                 );
