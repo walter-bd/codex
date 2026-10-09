@@ -476,7 +476,6 @@ impl ChatWidget {
                 /*summary*/ None,
                 /*service_tier*/ None,
                 /*collaboration_mode*/ None,
-                /*personality*/ None,
             )));
             tx.send(AppEvent::UpdateModel(switch_model_for_events.clone()));
             tx.send(AppEvent::UpdateReasoningEffort(Some(
@@ -490,7 +489,7 @@ impl ChatWidget {
             tx.send(AppEvent::PersistRateLimitSwitchPromptHidden);
         })];
         let description = if preset.description.is_empty() {
-            Some("Uses fewer credits for upcoming turns.".to_string())
+            Some("Uses fewer credits for upcoming turns".to_string())
         } else {
             Some(preset.description)
         };
@@ -517,7 +516,7 @@ impl ChatWidget {
             SelectionItem {
                 name: "Keep current model (never show again)".to_string(),
                 description: Some(
-                    "Hide future rate limit reminders about switching models.".to_string(),
+                    "Hide future rate limit reminders about switching models".to_string(),
                 ),
                 selected_description: None,
                 is_current: false,
@@ -567,9 +566,8 @@ impl ChatWidget {
                 ..Default::default()
             },
             SelectionItem {
-                name: "No".to_string(),
+                name: "No (default)".to_string(),
                 display_shortcut: Some(key_hint::plain(KeyCode::Char('n')).into()),
-                is_default: true,
                 dismiss_on_select: true,
                 ..Default::default()
             },
